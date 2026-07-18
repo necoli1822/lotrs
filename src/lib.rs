@@ -61,6 +61,22 @@ pub struct Model {
     w: Weights,
     /// aa byte -> index 1..=20 (0 = pad/unknown), matching training's AA_IDX.
     aa_to_idx: [usize; 256],
+    /// Conv weights flattened to contiguous `[cout*cin*k]` per layer (row-major
+    /// `(co*cin+ci)*k + dk`), so the hot loop reads them without pointer-chasing the
+    /// nested `Vec<Vec<Vec<f32>>>`. Same values, same order — purely a memory layout.
+    conv_wf: Vec<Vec<f32>>,
+}
+
+/// Flatten a `[cout][cin][k]` weight tensor to a contiguous `[cout*cin*k]` vector in
+/// row-major order, preserving element order exactly.
+fn flatten3(w: &[Vec<Vec<f32>>]) -> Vec<f32> {
+    let mut v = Vec::new();
+    for a in w {
+        for b in a {
+            v.extend_from_slice(b);
+        }
+    }
+    v
 }
 
 /// Trained weights, gzip-compressed and embedded at compile time (kept under the
@@ -89,7 +105,13 @@ impl Model {
             aa_to_idx[c as usize] = i + 1;
             aa_to_idx[c.to_ascii_lowercase() as usize] = i + 1;
         }
-        Ok(Model { aa_to_idx, w })
+        let conv_wf = vec![
+            flatten3(&w.conv1_w),
+            flatten3(&w.conv2_w),
+            flatten3(&w.conv3_w),
+            flatten3(&w.conv4_w),
+        ];
+        Ok(Model { aa_to_idx, conv_wf, w })
     }
 
     /// The model's class labels (compartments), in output order.
@@ -125,10 +147,10 @@ impl Model {
             }
         }
         // 4 conv+ReLU (same-pad)
-        let h1 = conv1d_relu(&oh, chan, l, &self.w.conv1_w, &self.w.conv1_b, c, self.w.k);
-        let h2 = conv1d_relu(&h1, c, l, &self.w.conv2_w, &self.w.conv2_b, c, self.w.k);
-        let h3 = conv1d_relu(&h2, c, l, &self.w.conv3_w, &self.w.conv3_b, c, self.w.k);
-        let h = conv1d_relu(&h3, c, l, &self.w.conv4_w, &self.w.conv4_b, c, self.w.k);
+        let h1 = conv1d_relu(&oh, chan, l, &self.conv_wf[0], &self.w.conv1_b, c, self.w.k);
+        let h2 = conv1d_relu(&h1, c, l, &self.conv_wf[1], &self.w.conv2_b, c, self.w.k);
+        let h3 = conv1d_relu(&h2, c, l, &self.conv_wf[2], &self.w.conv3_b, c, self.w.k);
+        let h = conv1d_relu(&h3, c, l, &self.conv_wf[3], &self.w.conv4_b, c, self.w.k);
 
         // global avg-pool ++ max-pool over the FULL length L (no masking — matches training)
         let mut pooled = vec![0.0f32; 2 * c];
@@ -173,33 +195,55 @@ impl Model {
     }
 }
 
+/// `conv1d` with `same` padding (k/2) followed by ReLU. `inp` is `[cin][L]` row-major,
+/// `w` is flattened `[cout*cin*k]` (`(co*cin+ci)*k + dk`); returns `[cout][L]` row-major.
+///
+/// Loop order is `co -> ci -> dk -> t`: for each `(ci, dk)` tap the innermost loop is a
+/// contiguous `out[t] += w * inp[t + shift]` AXPY over a branch-free `t` range, which
+/// auto-vectorizes. Byte-identical to the naive `co -> t -> ci -> dk` form — every output
+/// element still accumulates its in-bounds taps in `ci`-major, `dk`-minor order, so the
+/// floating-point result is unchanged; only the loop nesting and weight layout move.
 fn conv1d_relu(
     inp: &[f32],
     cin: usize,
     l: usize,
-    w: &[Vec<Vec<f32>>],
+    w: &[f32],
     b: &[f32],
     cout: usize,
     k: usize,
 ) -> Vec<f32> {
-    let pad = k / 2;
+    let pad = k as isize / 2;
     let mut out = vec![0.0f32; cout * l];
     for co in 0..cout {
-        let wco = &w[co];
-        let bias = b[co];
-        for t in 0..l {
-            let mut acc = bias;
-            for ci in 0..cin {
-                let wci = &wco[ci];
-                let base = ci * l;
-                for dk in 0..k {
-                    let ii = t as isize + dk as isize - pad as isize;
-                    if ii >= 0 && (ii as usize) < l {
-                        acc += wci[dk] * inp[base + ii as usize];
-                    }
+        let orow = &mut out[co * l..co * l + l];
+        for o in orow.iter_mut() {
+            *o = b[co];
+        }
+        let wco = &w[co * cin * k..(co + 1) * cin * k];
+        for ci in 0..cin {
+            let irow = &inp[ci * l..ci * l + l];
+            let wci = &wco[ci * k..ci * k + k];
+            for dk in 0..k {
+                let wt = wci[dk];
+                let shift = dk as isize - pad;
+                let (t0, t1) = if shift >= 0 {
+                    (0usize, l.saturating_sub(shift as usize))
+                } else {
+                    (((-shift) as usize).min(l), l)
+                };
+                if t0 >= t1 {
+                    continue;
+                }
+                let src = (t0 as isize + shift) as usize;
+                for (o, &x) in orow[t0..t1].iter_mut().zip(&irow[src..src + (t1 - t0)]) {
+                    *o += wt * x;
                 }
             }
-            out[co * l + t] = if acc > 0.0 { acc } else { 0.0 };
+        }
+        for o in orow.iter_mut() {
+            if *o < 0.0 {
+                *o = 0.0;
+            }
         }
     }
     out

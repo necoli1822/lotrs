@@ -35,6 +35,11 @@ was verified to match the reference PyTorch model to 6 decimal places.
 
 ## Changelog
 
+### 0.1.1
+- Performance: rewrote the `conv1d` kernel (branch-free contiguous AXPY inner loop +
+  flattened weight layout). ~4× faster single-thread; **bit-identical output** (same
+  floating-point accumulation order — verified byte-for-byte on a full proteome).
+
 ### 0.1.0
 - Initial release: distilled/trained pure-Rust model, gzip-embedded weights, PyTorch-parity verified.
 
